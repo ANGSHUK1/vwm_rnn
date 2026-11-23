@@ -33,61 +33,103 @@ def generate_target(presence, theta, stimuli_present=True):
     u_t = u_0 * (1 if stimuli_present else 0) 
     return u_t
 
-def generate_input(presence, theta, input_strength=40, noise_level=0.0, T_init=0, T_stimi=400, T_delay=0, T_decode=800, dt=10):
-    """
-    Generate a 3D input tensor of shape (steps, num_trials, 3 * max_item_num) without loops.
 
-    Args:
-        presence: (num_trials, max_item_num) binary tensor indicating presence of items.
-        theta: (num_trials, max_item_num) tensor of angles.
-        noise_level: Noise level to be added to theta.
-        T_init, T_stimi, T_delay, T_decode: Timings for each phase (in ms).
-        dt: Time step size (in ms).
+
+def compute_projection(cos_theta, sin_theta, presence):
+    u_0 = torch.stack((
+        1 + cos_theta / math.sqrt(2) + sin_theta / math.sqrt(6),
+        1 - cos_theta / math.sqrt(2) + sin_theta / math.sqrt(6),
+        1 - 2 * sin_theta / math.sqrt(6),
+    ), dim=-1) * presence.unsqueeze(-1)  # (num_trials, max_item_num, 3)
+    return u_0
+
+
+def generate_input(presence, theta_colour, theta_orient,
+                   probe_idx=None, cue_type=None, shared_cue=True,
+                   input_strength=40, noise_level_color=0.0, noise_level_orient=0.0,
+                   T_init=0, T_stimi=400, T_delay=0, T_decode=800, dt=10):
+    """
+    Stimulus phase: every present item shows [colour, orient].
+    Decode phase:   the probed item is cued by ONE feature; the model reports the OTHER.
+                    cue_type 0 = cue colour -> report orient
+                    cue_type 1 = cue orient -> report colour
+
+    shared_cue=False: input dim = 12 * M, per item [colour, orient, cue colour, cue orient]
+        stimulus: [col, ori, 0, 0]     decode: [0, 0, cue_col, cue_ori] (probed item only)
+    shared_cue=True:  input dim = 6 * M + 6, [item0 col, item0 ori, ..., cue colour, cue orient]
 
     Returns:
-        u_t_stack: (num_trials, steps, 3 * max_item_num) tensor of input vectors over time.
+        u_t_stack:   (N, steps, input_dim)
+        target:      (N, steps, 6) [colour(3), orient(3)] of probed item, zero outside decode
+        dec_mask:    (steps,) 1 during decode
+        report_mask: (N, 6) 1 on the feature to report, 0 on the cued feature
+        probe_idx:   (N,)
+        cue_type:    (N,)
     """
-    # Total simulation time and steps
+
     T_simul = T_init + T_stimi + T_delay + T_decode
     steps = int(T_simul / dt)
     num_trials, max_item_num = presence.shape
     device = presence.device
-    # Add noise to theta
-    theta_noisy = theta + noise_level * torch.randn(
-        (num_trials, max_item_num), device=device
-    )
+    ar = torch.arange(num_trials, device=device)
+
+    theta_noisy = theta_colour + noise_level_color * torch.randn((num_trials, max_item_num), device=device)
+    theta_noisy_orient = theta_orient + noise_level_orient * torch.randn((num_trials, max_item_num), device=device)
     theta_noisy = (theta_noisy + torch.pi) % (2 * torch.pi) - torch.pi
+    theta_noisy_orient = (theta_noisy_orient + torch.pi) % (2 * torch.pi) - torch.pi
+    
+    color_rep = compute_projection(torch.cos(theta_noisy), torch.sin(theta_noisy), presence)        # (N, M, 3)
+    orient_rep = compute_projection(torch.cos(theta_noisy_orient),
+                                        torch.sin(theta_noisy_orient), presence)                                # (N, M, 3)
 
-    # Compute the 2D positions (cos and sin components) for all items
-    cos_theta = torch.cos(theta_noisy)  # (num_trials, max_item_num)
-    sin_theta = torch.sin(theta_noisy)  # (num_trials, max_item_num)
+    if probe_idx is None:
+        probe_idx = torch.multinomial(presence.float(), 1).squeeze(-1)                               # (N,)
+    if cue_type is None:
+        cue_type = torch.randint(0, 2, (num_trials,), device=device)   
+    col_cue = (cue_type == 0).float()
+    
+                                                      # (N,)
+    probed_col = color_rep[ar, probe_idx]                                                            # (N, 3)
+    probed_ori = orient_rep[ar, probe_idx]   
+    
+    if not shared_cue:
+        zeros3 = torch.zeros_like(color_rep)
+        sel = F.one_hot(probe_idx, max_item_num).float().unsqueeze(-1)                               # (N, M, 1)
+        cue_col = color_rep * sel * col_cue[:, None, None]
+        cue_ori = orient_rep * sel * (1 - col_cue)[:, None, None]
 
-    # Stack cos and sin into a single tensor along the last dimension
-    # Then multiply by presence to zero-out absent items
-    if positive_input:
-        # Transform to positive input space using 3D encoding
-        u_0 = ( torch.stack((
-                    1 + cos_theta / math.sqrt(2) + sin_theta / math.sqrt(6), 
-                    1 - cos_theta / math.sqrt(2) + sin_theta / math.sqrt(6),
-                    1 - 2 * sin_theta / math.sqrt(6),
-                ), dim=-1) ) * presence.unsqueeze(-1) # (num_trials, max_item_num, 3)
+        u_stim = torch.cat([color_rep, orient_rep, zeros3, zeros3], dim=-1).reshape(num_trials, -1)  # (N, 12M)
+        u_dec = torch.cat([zeros3, zeros3, cue_col, cue_ori], dim=-1).reshape(num_trials, -1)        # (N, 12M)
     else:
-        # Standard 2D cosine/sine encoding
-        u_0 = ( torch.stack((cos_theta, sin_theta), dim=-1) ) * presence.unsqueeze(-1) # (num_trials, max_item_num, 2)
+        items = torch.cat([color_rep, orient_rep], dim=-1).reshape(num_trials, -1)                   # (N, 6M)
+        cue = torch.cat([probed_col * col_cue[:, None],
+                         probed_ori * (1 - col_cue)[:, None]], dim=-1)                                # (N, 6)
 
-    # Reshape to match output shape (combine cos and sin into one dimension)
-    u_0 = u_0.view(num_trials, -1)  # (num_trials, 3 * max_item_num)
+        u_stim = torch.cat([items, torch.zeros(num_trials, 6, device=device)], dim=-1)               # (N, 6M+6)
+        u_dec = torch.cat([torch.zeros_like(items), cue], dim=-1)                                    # (N, 6M+6)
 
-    # Create temporal mask: stimuli only present during stimulus period
-    stimuli_present_mask = (torch.arange(steps, device=device) * dt >= T_init) & \
-                           (torch.arange(steps, device=device) * dt < T_init + T_stimi)
-    stimuli_present_mask = stimuli_present_mask.float().unsqueeze(-1).unsqueeze(-1)  # (steps, 1, 1)
+    t = torch.arange(steps, device=device) * dt
+    stim_mask = ((t >= T_init) & (t < T_init + T_stimi)).float()                                     # (steps,)
+    dec_mask = (t >= T_init + T_stimi + T_delay).float()                                             # (steps,)
 
-    # Apply temporal mask and normalize by number of items
-    u_t_stack = u_0.unsqueeze(0) * stimuli_present_mask  # (steps, num_trials, 3 * max_item_num)
-    u_t_stack = u_t_stack.transpose(0, 1) * input_strength / max_item_num  # (num_trials, steps, 3 * max_item_num)
+    u_t_stack = stim_mask[None, :, None] * u_stim[:, None, :] \
+              + dec_mask[None, :, None] * u_dec[:, None, :]                                          # (N, steps, D)
+    u_t_stack = u_t_stack * input_strength / max_item_num
 
-    return u_t_stack
+    # --- target: both features of probed item; report_mask picks which one is scored ---
+    th_c_probed = theta_colour[ar, probe_idx]                                                                # (N,)
+    th_o_probed = theta_orient[ar, probe_idx]                                                                # (N,)
+    target_model = torch.stack([torch.cos(th_c_probed), torch.sin(th_c_probed),
+                          torch.cos(th_o_probed), torch.sin(th_o_probed)], dim=-1)        
+    # target = target[:, None, :] * dec_mask[None, :, None]             
+    target_thetas = torch.where(cue_type == 0, th_o_probed, th_c_probed)   # (N,)                                 # (N, steps, 6)
+
+    report_col = (1 - col_cue)[:, None].expand(-1, 2)  
+    report_ori = col_cue[:, None].expand(-1, 2)        
+    report_mask = torch.cat([report_col, report_ori], dim=-1)    
+    
+    return u_t_stack, target_model, target_thetas, report_mask, probe_idx, cue_type
+
 
 def plot_results(decoded_orientations_dict):
     """Plot decoded orientations over time with target references."""

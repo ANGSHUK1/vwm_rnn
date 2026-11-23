@@ -120,7 +120,7 @@ class RNNMemoryModel(nn.Module):
         if self.positive_input:
             # Positive-only input weights (more biologically realistic)
             std = 0.418
-            input_dim = max_item_num * 3  # 3 dimensional positive input (see report)
+            input_dim = (max_item_num+1) * 6   # 3 dimensional positive input (see report)
             self.B = nn.Parameter(
                 torch.abs(torch.randn(num_neurons, input_dim, device=device)) * std
             )
@@ -147,7 +147,7 @@ class RNNMemoryModel(nn.Module):
 
         # Initialize readout weight matrix F
         # Maps from neural activities to decoded orientations
-        output_dim = max_item_num * 2  # cos, sin for each decoded item
+        output_dim = 4  # cos, sin for each decoded item
         std = (2 / (num_neurons + output_dim))**0.5
         self.F = nn.Parameter(
             torch.randn(output_dim, num_neurons, device=device) * std
@@ -348,30 +348,14 @@ class RNNMemoryModel(nn.Module):
         return (self.F @ self.observed_r(r).T).T
     
     @torch.jit.export
-    def decode(self, u_hat: torch.Tensor) -> torch.Tensor:
-        """
-        Convert cosine/sine representations to angular orientations.
-        
-        Transforms 2D vector representations back to angles using atan2.
-        
-        Args:
-            u_hat (torch.Tensor): Unnormalised Cosine/sine components [steps, trials, max_items * 2]
-                                 Alternating cos, sin values for each item
-        
-        Returns:
-            torch.Tensor: Decoded angles [trials, max_items] in radians (-π to π)
-        """
-        # Reshape to separate cos/sin components: (steps, trials, max_items, 2)
-        u_hat_reshaped = u_hat.reshape(u_hat.shape[0], u_hat.shape[1], -1, 2)
+    def decode(self, u_hat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        trials = u_hat.shape[0]
+        u = u_hat.reshape(trials, 2, 2)                                # [trials, channel, (cos, sin)]
 
-        # Average over time steps to get final decoded values
-        u_hat_reshaped = u_hat_reshaped.mean(dim=0)  # (trials, max_items, 2)
-
-        # Extract cosine and sine components
-        cos_thetas = u_hat_reshaped[..., 0]  # (trials, max_items)
-        sin_thetas = u_hat_reshaped[..., 1]  # (trials, max_items)
-        
-        # Convert to angles using atan2
-        decoded_thetas = torch.atan2(sin_thetas, cos_thetas)  # (trials, max_items)
+        # Raw angles for both channels
+        angles = torch.atan2(u[..., 1], u[..., 0])                     # [trials, 2], in (-pi, pi]
+        # Pick the reported channel per trial
+        feat_mask = mask.reshape(trials, 2, 2)[..., 0]                 # [trials, 2], one-hot
+        decoded_thetas = (angles * feat_mask).sum(dim=1)               # [trials]
 
         return decoded_thetas

@@ -23,7 +23,7 @@ from utils import save_model_and_history, generate_target, generate_input
 
 
 def calc_eval_error(decoded_thetas: torch.Tensor, target_thetas: torch.Tensor, 
-                   presence: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                   mask_color: torch.Tensor, mask_orient: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Calculate evaluation-specific angular error between decoded and target orientations.
     
@@ -41,15 +41,17 @@ def calc_eval_error(decoded_thetas: torch.Tensor, target_thetas: torch.Tensor,
     """
     # Compute angular difference with proper wraparound handling
     angular_diff = (target_thetas - decoded_thetas + torch.pi) % (2 * torch.pi) - torch.pi
-    
-    # Calculate error per trial, accounting for variable set sizes
-    angular_error_per_trial = (angular_diff.abs() * presence).sum(dim=1) / presence.sum(dim=1)
+
+    err = angular_diff.abs()                        # (trials,), already per trial
+
+    error_orient = err[mask_orient.bool()].mean()
+    error_color  = err[mask_color.bool()].mean()
+
+    var_orient = err[mask_orient.bool()].var()
+    var_color = err[mask_color.bool()].var()
 
     # Compute statistics across trials
-    mean_ang_error = angular_error_per_trial.mean()
-    var_ang_error = angular_error_per_trial.var()
-
-    return mean_ang_error, var_ang_error
+    return error_color, var_color, error_orient, var_orient
 
 
 def _train_error_l2(u_hat: torch.Tensor, u_0: torch.Tensor, 
@@ -189,42 +191,45 @@ def _train_error_rad(u_hat: torch.Tensor, u_0: torch.Tensor,
     return error_per_trial.mean(), error_per_trial.var()
 
 
-def _train_error_norml2(u_hat: torch.Tensor, u_0: torch.Tensor, 
-                       presence: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _train_error_norml2(u_hat: torch.Tensor, u_0: torch.Tensor,
+                        mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Calculate normalized L2 training error.
-    
+
     Computes L2 error between normalized model output and normalized target
-    cosine/sine representations. Both u_hat and u_0 are normalized to unit
-    length before computing the L2 distance.
-    
+    cosine/sine representations of the probed item. Colour (dims 0:2) and
+    orientation (dims 2:4) are each normalized to unit length at every time
+    step, then averaged over steps before computing the L2 distance. Only the
+    masked (reported) feature is scored.
+
     Args:
-        u_hat (torch.Tensor): Model readout [steps, trials, max_items*2]
-        u_0 (torch.Tensor): Ground truth target [trials, max_items*2]
-        presence (torch.Tensor): Binary mask [trials, max_items]
-        
+        u_hat (torch.Tensor): Model readout [steps, trials, 4]
+                              (cos colour, sin colour, cos 2*orient, sin 2*orient)
+        u_0 (torch.Tensor): Ground truth target of the probed item [trials, 4]
+        mask (torch.Tensor): Binary loss mask [trials, 4], 1 on the reported feature's dims
+
     Returns:
         tuple: (mean_error, variance_error) - scalar training error statistics
     """
     steps, trials, _ = u_hat.shape
-    
-    # Reshape to separate cos/sin components
-    u_hat_reshaped = u_hat.reshape(steps, trials, -1, 2)  # [steps, trials, max_items, 2]
-    u_0_reshaped = u_0.reshape(trials, -1, 2)  # [trials, max_items, 2]
-    
-    # Normalize predictions and targets to unit length
-    u_hat_norm = F.normalize(u_hat_reshaped, dim=-1)  # [steps, trials, max_items, 2]
-    u_0_norm = F.normalize(u_0_reshaped, dim=-1)  # [trials, max_items, 2]
-    
-    # Average predictions over time steps
-    u_hat_norm_mean = u_hat_norm.mean(dim=0)  # [trials, max_items, 2]
-    
-    # Calculate L2 error per item
-    error_per_item = torch.linalg.norm(u_0_norm - u_hat_norm_mean, dim=-1)  # [trials, max_items]
-    
-    # Average over items with presence masking
-    error_per_trial = (error_per_item * presence).sum(dim=1) / presence.sum(dim=1)
-    
+
+    # Split into features: [..., features, (cos, sin)]
+    u_hat_reshaped = u_hat.reshape(steps, trials, 2, 2)  # [steps, trials, 2, 2]
+    u_0_reshaped = u_0.reshape(trials, 2, 2)              # [trials, 2, 2]
+    mask_reshaped = mask.reshape(trials, 2, 2)            # [trials, 2, 2]
+
+    # Normalize each feature's (cos, sin) to unit length (per time step)
+    u_hat_norm = F.normalize(u_hat_reshaped, dim=-1)      # [steps, trials, 2, 2]
+    u_0_norm = F.normalize(u_0_reshaped, dim=-1)          # [trials, 2, 2]
+
+    # Average normalized predictions over time steps
+    u_hat_norm_mean = u_hat_norm.mean(dim=0)              # [trials, 2, 2]
+
+    # Masked L2 error per trial (only the reported feature contributes)
+    error_per_trial = torch.sqrt(
+        (((u_0_norm - u_hat_norm_mean) ** 2) * mask_reshaped).sum(dim=(-2, -1))
+    )                                                      # [trials]
+
     return error_per_trial.mean(), error_per_trial.var()
 
 
@@ -236,7 +241,7 @@ _ERROR_FN = {
     "rad":      _train_error_rad,
 }
 
-def error_calc(model, r_stack, target_thetas, presence, train_err=True):
+def error_calc(model, target_train, r_stack, target_thetas, mask_coord, mask_color, mask_orient, train_err=True):
     """
     Calculates training error, evaluation error, and activation penalty.
 
@@ -257,14 +262,15 @@ def error_calc(model, r_stack, target_thetas, presence, train_err=True):
     """
     # slice r_stack and reshape for decoding and recover its original shape
     step_threshold = int((T_init + T_stimi + T_delay) / dt)
+    stim_threshold = int((T_init + T_stimi)/dt)
+
+    r_delay = r_stack[stim_threshold:step_threshold, :, :]
+
     r_decode = r_stack[step_threshold:, :, :]
     num_steps, num_trials, num_neurons = r_decode.shape
     u_hat = model.readout(r_decode.reshape(-1, num_neurons)).reshape(num_steps, num_trials, -1) # (steps, trial, max_items*2)
+    
 
-    # Generate target outputs (ground truth for training loss)
-    u_0 = generate_target(presence, target_thetas, stimuli_present=True)
-
-    # Calculate training error if enabled
     if train_err:
         try:
             calc_train_error = _ERROR_FN[error_def.lower()]
@@ -273,22 +279,29 @@ def error_calc(model, r_stack, target_thetas, presence, train_err=True):
                 f"Unknown error_def '{error_def}'. "
                 f"Valid options: {list(_ERROR_FN.keys())}"
             )
-        mean_train_error, var_train_error = calc_train_error(u_hat, u_0, presence)
+        mean_train_error, var_train_error = calc_train_error(u_hat, target_train, mask_coord)
     else:
         mean_train_error, var_train_error = torch.nan, torch.nan
 
     # Calculate evaluation error (angular)
-    decoded_thetas = model.decode(u_hat) # -> (trial, max_items)
-    mean_eval_error, var_eval_error = calc_eval_error(decoded_thetas, target_thetas, presence)
+    decoded_thetas = model.decode(u_hat.mean(dim = 0), mask_coord) # -> (trial, max_items)
+    error_color, var_color, error_orient, var_orient = calc_eval_error(decoded_thetas, target_thetas, mask_color, mask_orient)
 
     # Calculate activation penalty (using all time steps)
     activ_penalty = r_stack.abs().mean()
+    activ_penalty_probe = r_decode.abs().mean()
+    activ_penalty_delay = r_delay.abs().mean()
 
-    return mean_train_error, var_train_error, mean_eval_error, var_eval_error, activ_penalty
+    # return mean_train_error, var_train_error, mean_eval_error, var_eval_error, activ_penalty
+    return mean_train_error, var_train_error, error_color, var_color, error_orient, var_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay
+
+def _avg(buf):
+        return sum(buf) / len(buf) if len(buf) > 0 else float('nan')
+
 
 def train(model, model_dir, history=None, rank=0, world_size=1):
-    import torch.distributed as dist
-    distributed = (world_size > 1)
+    # import torch.distributed as dist
+    # distributed = (world_size > 1)
     best_model = None
     real_model = model.module if hasattr(model, 'module') else model
 
@@ -298,11 +311,17 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
     # If no history is provided, initialize empty history
     if history is None:
         history = {
-            "overall_errors": [],
-            "overall_std": [],
+            "overall_errors_color": [],
+            "overall_errors_orient": [],
+            "overall_std_color": [],
+            "overall_std_orient": [],
             "overall_activ": [],
-            "group_errors": [[] for _ in item_num],
-            "group_std": [[] for _ in item_num],
+            "overall_activ_probe": [], 
+            "overall_activ_delay": [], 
+            "group_errors_color": [[] for _ in item_num],
+            "group_errors_orient": [[] for _ in item_num],
+            "group_std_color": [[] for _ in item_num],
+            "group_std_orient": [[] for _ in item_num],
             "group_activ": [[] for _ in item_num],
             "iterations": [],
             "lr": [],
@@ -347,11 +366,15 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         early_stopping.set_state(history["early_stopping_state"])
 
     # Initialize buffers to store recent history
-    error_buffer = []
-    error_std_buffer = []
+    error_color_buffer, error_orient_buffer = [], []
+    std_color_buffer, std_orient_buffer = [], []
     activation_buffer = []
-    group_error_buffers = [[] for _ in item_num]  # Buffers for each group
-    group_std_buffers = [[] for _ in item_num]
+    activation_probe = []
+    activation_delay = []
+    group_error_color_buffers = [[] for _ in item_num]  # Buffers for each group
+    group_error_orient_buffers = [[] for _ in item_num]  # Buffers for each group
+    group_std_orient_buffers = [[] for _ in item_num]
+    group_std_color_buffers = [[] for _ in item_num]
     group_activ_buffers = [[] for _ in item_num]
 
     # Split num_trials into len(num_item) groups
@@ -374,7 +397,7 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         input_presence = torch.zeros(num_trials, max_item_num, device=device, requires_grad=True)
         start_index = 0
         for i, count in enumerate(trial_counts):
-            end_index = start_index + count
+            end_index = start_index + count 
             one_hot_indices = torch.stack([
                 torch.randperm(max_item_num, device=device)[:item_num[i]] for _ in range(count)
             ])
@@ -383,31 +406,54 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
             input_presence = input_presence_temp
             start_index = end_index
 
+
         # Update input_thetas every grad step
-        input_thetas = ((torch.rand(num_trials, max_item_num, device=device) * 2 * torch.pi) - torch.pi).requires_grad_()
+        input_thetas_color  = (torch.rand(num_trials, max_item_num, device=device) * 2 * torch.pi - torch.pi).requires_grad_()  # [-π, π)
+        input_thetas_orient = (torch.rand(num_trials, max_item_num, device=device) * 2*torch.pi - torch.pi).requires_grad_()         
 
         # Generate input tensor for all trials and time steps. (num_trials, steps, 2 * max_item_num)
         u_t = generate_input(
             presence=input_presence,
-            theta=input_thetas,
+            theta_colour=input_thetas_color,
+            theta_orient = input_thetas_orient,
             input_strength=input_strength,
-            noise_level=ILC_noise,
+            noise_level_color=ILC_noise,
+            noise_level_orient = ILC_noise, 
             T_init=T_init,
             T_stimi=T_stimi,
-            T_delay=T_delay,
+            T_delay=T_delay, 
             T_decode=T_decode,
             dt=dt,
         )
-        
-        r_output, _ = model(u_t, r0=None) # (trial, steps, neuron)
+
+        # print(u_t[0][220, -50, :])
+
+        #mask for sine and cosine coordinates    
+        mask_coord = u_t[3]; target = u_t[1]
+        # mask for color trials
+        mask_color  = (mask_coord[:, :2] == 1).any(dim=1).long()
+        # maks for orient trials
+
+        mask_orient = 1 - mask_color
+
+
+        r_output, _ = model(u_t[0], r0=None) # (trial, steps, neuron)
         r_output_T = r_output.transpose(0, 1)  # (steps, trial, neuron)
 
-        # Calculate total loss
-        mean_train_error, _, mean_eval_error, var_eval_error, activ_penalty = error_calc(real_model, r_output_T, input_thetas, input_presence, train_err=True)
+
+        #     # Calculate total loss
+        mean_train_error, variance_train_error, mean_error_col, var_error_col, mean_error_orient, var_error_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay = error_calc(model, target, r_output_T, u_t[2], mask_coord, mask_color, mask_orient, train_err = True)
         total_loss = lambda_err * mean_train_error + lambda_reg * activ_penalty
+        
+        # print(f'col:{mean_error_col}, var_col:{var_error_col}, orient:{mean_error_orient}, var_orient:{var_error_orient}')
+
+        # print('this is total_loss: ', total_loss.item())
         
         optimizer.zero_grad()
         total_loss.backward()
+        # for n, p in model.named_parameters():
+        #     print(n, p.grad.norm().item())
+
         optimizer.step()
         scheduler.step(total_loss)
         earlystop_counter = early_stopping(total_loss.detach().cpu(), model)
@@ -424,99 +470,125 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
             real_model.W.data = F.relu(real_model.W.data)  # Ensure raw W is non-negative if dales law is applied.
         
 
-        # Append errors and activations to the history buffers
-        error_buffer.append(mean_eval_error.item())
-        error_std_buffer.append(var_eval_error.sqrt().item())
-        activation_buffer.append((activ_penalty).item())
+    #     # Append errors and activations to the history buffers
+        error_color_buffer.append(mean_error_col.item())
+        error_orient_buffer.append(mean_error_orient.item())
+        std_color_buffer.append(var_error_col.sqrt().item())
+        std_orient_buffer.append(var_error_orient.sqrt().item())
+        activation_buffer.append(activ_penalty.item())
+        activation_probe.append(activ_penalty_probe.item())
+        activation_delay.append(activ_penalty_delay.item())
+
 
         start_index = 0
         for i, count in enumerate(trial_counts):
             end_index = start_index + count
-            _, _, gp_mean_eval_error, gp_var_eval_error, gp_activ_penalty = error_calc(real_model, 
+            _, _,  gp_mean_error_col, gp_var_error_col, gp_mean_error_orient, gp_var_error_orient, gp_activ_penalty, _, _ = error_calc(model, 
+                                target[start_index:end_index], 
                                 r_output_T[:, start_index:end_index], 
-                                input_thetas[start_index:end_index], 
-                                input_presence[start_index:end_index], 
+                                u_t[2][start_index:end_index], 
+                                mask_coord[start_index:end_index],
+                                mask_color[start_index:end_index], 
+                                mask_orient[start_index:end_index],
                                 train_err=False)
 
-            group_error_buffers[i].append(gp_mean_eval_error.item())
-            group_activ_buffers[i].append(gp_activ_penalty.item())
-            group_std_buffers[i].append(gp_var_eval_error.sqrt().item())
+            # print(f'grp_col:{gp_mean_error_col}, grp_var_col:{gp_var_error_col}, grp_mean_orient:{gp_mean_error_orient}, grp_var_orient:{gp_var_error_orient}')
+            group_error_color_buffers[i].append(gp_mean_error_col.item())
+            group_std_color_buffers[i].append(gp_var_error_col.sqrt().item())
 
+            group_error_orient_buffers[i].append(gp_mean_error_orient.item())
+            group_std_orient_buffers[i].append(gp_var_error_orient.sqrt().item())
+
+            group_activ_buffers[i].append(gp_activ_penalty.item())
             start_index = end_index
 
 
-        if iteration % logging_period == 0 and rank == 0:
-            # Calculate averages for buffers and store in history
-            history["overall_errors"].append(sum(error_buffer) / len(error_buffer))
-            history["overall_std"].append(sum(error_std_buffer) / len(error_std_buffer))
-            history["overall_activ"].append(sum(activation_buffer) / len(activation_buffer))
-            history["iterations"].append(iteration)
-            history["lr"].append(scheduler.get_last_lr()[0])
-            history["current_stage"] = stage
-            history["early_stopping_state"] = early_stopping.get_state()
-            
-            for i in range(len(group_error_buffers)):
-                history["group_errors"][i].append(sum(group_error_buffers[i]) / len(group_error_buffers[i]))
-                history["group_std"][i].append(sum(group_std_buffers[i]) / len(group_std_buffers[i]))
-                history["group_activ"][i].append(sum(group_activ_buffers[i]) / len(group_activ_buffers[i]))
-
-            # Clear all buffers
-            error_buffer.clear()
-            error_std_buffer.clear()
-            activation_buffer.clear()
-            for i in range(len(group_error_buffers)):
-                if len(group_error_buffers[i]) > logging_period:
-                    group_error_buffers[i].clear()
-                    group_std_buffers[i].clear()
-                    group_activ_buffers[i].clear()
-
-            # Update progress bar
-            if pbar is not None:
-                pbar.set_postfix(
-                    {
+        if iteration % logging_period == 0:
+                    history["overall_errors_color"].append(_avg(error_color_buffer))
+                    history["overall_errors_orient"].append(_avg(error_orient_buffer))
+                    history["overall_std_color"].append(_avg(std_color_buffer))
+                    history["overall_std_orient"].append(_avg(std_orient_buffer))
+                    history["overall_activ"].append(_avg(activation_buffer))
+                    history["overall_activ_probe"].append(_avg(activation_probe))
+                    history["overall_activ_delay"].append(_avg(activation_delay))
+                    history["iterations"].append(iteration)
+                    history["lr"].append(optimizer.param_groups[0]['lr'])
+                    history["current_stage"] = stage
+                    history["early_stopping_state"] = early_stopping.get_state()            
+                    
+                    for i in range(len(item_num)):
+                        history["group_errors_color"][i].append(_avg(group_error_color_buffers[i]))
+                        history["group_errors_orient"][i].append(_avg(group_error_orient_buffers[i]))
+                        history["group_std_color"][i].append(_avg(group_std_color_buffers[i]))
+                        history["group_std_orient"][i].append(_avg(group_std_orient_buffers[i]))
+                        history["group_activ"][i].append(_avg(group_activ_buffers[i])) 
+                    
+                    for buf in (error_color_buffer, error_orient_buffer, std_color_buffer,
+                                std_orient_buffer, activation_buffer):
+                        buf.clear()
+                    
+                    for bufs in (group_error_color_buffers, group_error_orient_buffers,
+                                group_std_color_buffers, group_std_orient_buffers, group_activ_buffers):
+                        for b in bufs:
+                            b.clear()
+        
+                    pbar.set_postfix({
                         "Stage": f"{stage+1}/{num_stages}",
                         "Noise": f"{history['stage_noise_levels'][stage]:.3g}",
-                        "Error": f"{history['overall_errors'][-1]:.3g}rad",
+                        "ErrCol": f"{history['overall_errors_color'][-1]:.3g}rad",
+                        "ErrOri": f"{history['overall_errors_orient'][-1]:.3g}rad",
                         "Activ": f"{history['overall_activ'][-1]:.2g}Hz",
-                        "lr": f"{scheduler.get_last_lr()[0]:.0e}",
-                    }
-                )
-                pbar.update(logging_period)
+                        "Activ Probe": f"{history['overall_activ_probe'][-1]:.2g}Hz",
+                        "Activ Delay": f"{history['overall_activ_delay'][-1]:.2g}Hz",
+                        "lr": f"{optimizer.param_groups[0]['lr']:.0e}",
+                    })
+                    pbar.update(logging_period)
 
-            # Save model and history every logging_period iterations
-            os.makedirs(f'{model_dir}/models', exist_ok=True)
-            save_model_and_history(model, history, 
-                                model_dir,
-                                model_name=f'model_iteration{iteration}')
+    #         # Save model and history every logging_period iterations
+                    if model_dir is not None:
+                        os.makedirs(f'{model_dir}/models', exist_ok=True)
+                        save_model_and_history(model, history, model_dir,
+                                            model_name=f'model_iteration{iteration}')
 
-        # Distributed synchronization of early stop flag: only use rank 0's early stop, other ranks synchronize this flag every iteration
-        early_stop_tensor = torch.tensor([float(early_stopping.early_stop)], device=device)
-        dist.broadcast(early_stop_tensor, src=0)
-        if rank != 0:
-            early_stopping.early_stop = bool(early_stop_tensor.item())
-            
+                         
+    #     # Distributed synchronization of early stop flag: only use rank 0's early stop, other ranks synchronize this flag every iteration
         if early_stopping.early_stop:
-            # All ranks synchronously execute the early stop branch
-            if stage+1 < num_stages:
-                if rank == 0:
-                    print(f"Early stopping at iter {iteration}, stage {stage}")
+            if stage + 1 < num_stages:
+                # Plateaued at this noise level -> move to the next stage
+                print(f"Early stopping at iter {iteration}, stage {stage}")
                 stage += 1
                 history["current_stage"] = stage
                 history["stage_switch_iters"].append(iteration)
                 early_stopping = EarlyStopping(patience=early_stop_patience, verbose=False)
                 for param_group in optimizer.param_groups:
                     param_group['lr'] = eta
+                # Fresh LR scheduler so it does not compare against the previous stage's best loss
                 history["early_stopping_state"] = None
             else:
-                if rank == 0:
-                    pbar.close()
-                    print(f"Early stopping at iter {iteration}, stage {stage}")
-                    print(f"Training completed. Saving best model...")
-
-                    history["training_completed"] = True
-                    history["early_stopping_state"] = early_stopping.get_state()
+                pbar.close()
+                print(f"Early stopping at iter {iteration}, stage {stage}")
+                print("Training completed. Saving best model...")
+                history["training_completed"] = True
+                history["early_stopping_state"] = early_stopping.get_state()
+                if model_dir is not None:
                     os.makedirs(f'{model_dir}/models', exist_ok=True)
-                    save_model_and_history(best_model, history, model_dir, model_name=f'model_best')
+                    save_model_and_history(best_model, history, model_dir, model_name='model_best')
                 return history
-
+ 
+    pbar.close()
     return history
+
+
+if __name__ == "__main__":
+    num_neurons_list = [128, 256, 512]
+    proj_dir = r"C:\Users\65826\Desktop\VWM_RNN_results"
+    for num_neurons in num_neurons_list:
+        print(f'Training model with {num_neurons} neurons')
+        model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}')
+        os.makedirs(model_dir, exist_ok=True)
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = RNNMemoryModel(max_item_num, num_neurons, dt, tau_min, tau_max, spike_noise_type,
+                            final_spike_noise_factor, saturation_firing_rate, device, positive_input, dales_law)
+        model = model.to(device)
+        history = train(model=model, model_dir=model_dir)
