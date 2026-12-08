@@ -16,6 +16,55 @@ import torch.nn.functional as F
 import math
 from typing import Optional, Tuple, Union
 
+class VonMisesPopulation(nn.Module):
+    """
+    s_i = sum_j exp[ p1 k1_i cos(theta_j - phi_i) + p2 k2_i cos(2(Phi_j - psi_i)) - k1_i - k2_i ]
+
+    theta : colour      in [-pi, pi)      (B, N)
+    Phi   : orientation in [-pi/2, pi/2)  (B, N)
+    p     : (B, 2) gates for this time step, p[:, 0] = p1 (colour), p[:, 1] = p2 (orientation)
+    mask  : (B, N) bool, True = item present
+    returns (B, M)
+    """
+    def __init__(self, M , input_strength, kappa1_init = 1.0, kappa2_init= 1.0, kappa_min=1e-3, device = 'cpu'):
+        super().__init__()
+        
+        self.register_buffer("phi", torch.arange(M) / M * 2 * torch.pi - torch.pi)   # colour pref, [-pi, pi)
+        self.register_buffer("psi", (torch.arange(M) / M)[torch.randperm(M)] * torch.pi - torch.pi / 2)   # orientation pref, [-pi/2, pi/2)
+        self.k1 = nn.Parameter(torch.full((M,), float(kappa1_init)))
+        self.k2 = nn.Parameter(torch.full((M,), float(kappa2_init)))
+        self.input_strength = input_strength
+        # input scale per neuron
+        
+        self.kappa_min = kappa_min 
+
+    @torch.no_grad()
+    def clamp_kappa(self):
+        self.k1.clamp_(min=self.kappa_min)
+        self.k2.clamp_(min=self.kappa_min)
+
+    def forward(self, theta, Phi, p, mask=None):
+
+        g1 = p[:, 0:1] * self.k1                                                    # (B, M)
+        g2 = p[:, 1:2] * self.k2  
+
+        Phi2, psi2 = 2 * Phi, 2 * self.psi
+
+        X = torch.stack([theta.cos(), theta.sin(), Phi2.cos(), Phi2.sin()], -1)    # (B, N, 4)
+        W = torch.stack([g1 * self.phi.cos(), g1 * self.phi.sin(),
+                         g2 * psi2.cos(),     g2 * psi2.sin()], -1)                # (B, M, 4)
+        L = X @ W.transpose(-1, -2) - (g1 + g2)[:, None, :] 
+        
+        s = L.exp()                                                                 # (B, N, M)
+        if mask is not None:
+            s = s * mask[..., None]                                                 # absent items → 0
+        
+        s = s.sum(dim=-2)                                                           # (B, M)
+
+        norm = torch.special.i0e(g1) * torch.special.i0e(g2)                        # (B, M)
+        return self.input_strength * s / norm                   # (B, M)
+  
+
 class RNNMemoryModel(nn.Module):
     """
     Biologically plausible recurrent neural network for visual working memory tasks.
@@ -49,11 +98,12 @@ class RNNMemoryModel(nn.Module):
         F (nn.Parameter): Readout weight matrix [output_dim x num_neurons]
     """
     
-    def __init__(self, max_item_num: int, num_neurons: int, dt: float = 0.1, 
+    def __init__(self, max_item_num: int, num_neurons: int, num_sensory_neurons:int, input_strength: int, dt: float = 0.1, 
                  tau_min: float = 50, tau_max: float = 50, 
                  spike_noise_type: str = "gamma", spike_noise_factor: float = 0.0, 
                  saturation_firing_rate: float = 60.0, device: str = 'cpu', 
                  positive_input: bool = True, dales_law: bool = True):
+    
         super(RNNMemoryModel, self).__init__()
         # Initialize core parameters
         self.num_neurons = num_neurons
@@ -67,6 +117,8 @@ class RNNMemoryModel(nn.Module):
         self.positive_input = positive_input
         self.saturation_firing_rate = saturation_firing_rate
         self.dales_law = dales_law
+        self.sensory_model = VonMisesPopulation(M = num_sensory_neurons, input_strength = input_strength, device=device)
+ 
 
         # Select noise function based on type
         if spike_noise_type.lower() == "gamma":
@@ -115,24 +167,6 @@ class RNNMemoryModel(nn.Module):
         
         self.register_buffer('tau', tau)
 
-        # Initialize input weight matrix B
-        # Maps from stimulus features to neural activations
-        if self.positive_input:
-            # Positive-only input weights (more biologically realistic)
-            std = 0.418
-            input_dim = (max_item_num+1) * 6   # 3 dimensional positive input (see report)
-            self.B = nn.Parameter(
-                torch.abs(torch.randn(num_neurons, input_dim, device=device)) * std
-            )
-        else:
-            # Unrestricted input weights
-            std = 0.418 # This number is not derived for naive input.
-            input_dim = max_item_num * 2  # cos, sin for each item
-            self.B = nn.Parameter(
-                torch.randn(num_neurons, input_dim, device=device) * std
-            )
-        
-        # Initialize recurrent weight matrix W
         if self.dales_law:
             # Non-negative weights only (will be multiplied by Dale's sign)
             std = 1 / (num_neurons * 0.682)**0.5
@@ -144,6 +178,12 @@ class RNNMemoryModel(nn.Module):
             self.W = nn.Parameter(
                 torch.randn(num_neurons, num_neurons, device=device) / num_neurons**0.5
             )
+
+            
+        if self.positive_input:
+            std = 1.25331413 / num_sensory_neurons
+            self.B = nn.Parameter(torch.randn(num_neurons, num_sensory_neurons, device=device).abs() * std)
+
 
         # Initialize readout weight matrix F
         # Maps from neural activities to decoded orientations
@@ -281,57 +321,42 @@ class RNNMemoryModel(nn.Module):
         else:
             return r
     
-    def forward(self, u: torch.Tensor, r0: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Forward pass through the RNN. Single time step simulation.
-        
-        Implements continuous-time dynamics with Euler integration:
-        τ dr/dt = -r + Phi(W^T @ r + B^T @ u)
-        
-        Args:
-            u (torch.Tensor): Input sequence [batch_size, seq_len, input_size]
-                            where input_size = 3*max_item_num (cos, sin, presence per item)
-            r0 (torch.Tensor, optional): Initial hidden state [1, batch_size, num_neurons]
-                                       If None, initialized to zeros
-                                       
-        Returns:
-            tuple: (r_output, r_final)
-                - r_output: All hidden states [batch_size, seq_len, num_neurons]
-                - r_final: Final hidden state [1, batch_size, num_neurons]
-        """
-        batch_size, seq_len, _ = u.size()  # Extract dimensions from input
-        if r0 is None:
-            r0 = torch.zeros(1, batch_size, self.num_neurons, device=self.device)
-
-        # Explicitly assert that r0 is not None to satisfy TorchScript type inference
-        assert r0 is not None, "r0 should never be None at this point"
-
-        # Initialize the firing rate for all time steps
-        r_output = torch.zeros(batch_size, seq_len, self.num_neurons, device=self.device)
-        
-        # Current firing rate
-        r = r0.squeeze(0)  # Shape: (batch_size, neuron)
-
-        # Compute effective W with or without Dale's law enforcement.
-        effective_W = self.W * self.dales_sign.view(1, -1)
-        
-        for t in range(seq_len):
-            assert torch.all(r >= 0), "Negative values detected in r!"
-            assert torch.all(torch.isfinite(r)), "NaN or Inf detected in r!"
-
-            u_t = u[:, t, :]  # Current input at time step t: (batch_size, input_size)
-
-            # RNN dynamics: τ * dr/dt + r = Φ(W * r + B * u)
-            r_dot = (-r + self.activation_function(effective_W @ self.observed_r(r).T + self.B @ u_t.T).T) / self.tau
-            
-            # Update firing rate with Euler integration
-            r = r + self.dt * r_dot
-            
-            # Store the firing rate for this time step
-            r_output[:, t, :] = r
-
-        # Return all hidden states and the final hidden state
-        return r_output, r.unsqueeze(0)
+    def forward(self, theta: torch.Tensor, Phi: torch.Tensor, p: torch.Tensor,
+                    mask: torch.Tensor, phase_matrix:torch.Tensor, r0: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+            """
+            Run the RNN over a whole trial.
+    
+    
+            Args (all from make_trials):
+                theta : (B, T, N) colour per item per time step
+                Phi   : (B, T, N) orientation per item per time step
+                p     : (B, T, 2) gates per time step
+                mask  : (B, T, N) bool, items fed in at each time step
+                r0    : optional (1, B, num_neurons)
+            Returns:
+                r_output (B, T, num_neurons), r_final (1, B, num_neurons)
+            """
+            batch_size, seq_len, _ = theta.shape
+            if r0 is None:
+                r0 = torch.zeros(1, batch_size, self.num_neurons, device=self.device)
+            assert r0 is not None
+    
+            r_output = torch.zeros(batch_size, seq_len, self.num_neurons, device=self.device)
+            r = r0.squeeze(0)                                              # (B, M)
+            effective_W = self.W * self.dales_sign.view(1, -1)
+    
+            for t in range(seq_len):
+                assert torch.all(r >= 0), "Negative values detected in r!"
+                assert torch.all(torch.isfinite(r)), "NaN or Inf detected in r!"
+    
+                s   = self.sensory_model(theta[:, t], Phi[:, t], p[:, t], mask[:, t])  
+                inp = phase_matrix[:, t, None] * (s @ self.B.T)   
+                rec = (effective_W @ self.observed_r(r).T).T        
+                r_dot = (-r + self.activation_function(rec + inp)) / self.tau
+                r = r + self.dt * r_dot
+                r_output[:, t, :] = r
+    
+            return r_output, r.unsqueeze(0)
     
     @torch.jit.export
     def readout(self, r: torch.Tensor) -> torch.Tensor:

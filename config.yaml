@@ -1,7 +1,8 @@
 model_params:
-  max_item_num: 5
-  item_num: [1, 2, 3, 4, 5]
+  max_item_num: 6
+  item_num: [1, 2, 3, 4, 5, 6]
   num_neurons: 512
+  num_sensory_neurons: 40
   dt: 10
   tau_max: 300
   tau_min: 50
@@ -9,7 +10,7 @@ model_params:
   final_spike_noise_factor: 0.5
   spike_noise_type: 'gamma'
   positive_input: true
-  input_strength: 60
+  input_strength: 12
   saturation_firing_rate: 60
   dales_law: true
   T_init: 20
@@ -26,9 +27,9 @@ training_params:
   eta: 0.0001
   lambda_reg: 0.00001
   lambda_err: 1.0
-  num_trials: 1000
+  num_trials: 2400
   logging_period: 10
-  early_stop_patience: 300
+  early_stop_patience: 120
   adaptive_lr_patience: 100
   multi_stage_training:
     num_stage: 5

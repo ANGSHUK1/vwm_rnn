@@ -17,11 +17,12 @@ import os
 import shutil
 import argparse
 
-parser = argparse.ArgumentParser(description="Specify YAML configuration file path")
-parser.add_argument("--config", type=str, default="./config.yaml", help="Path to YAML configuration file")
-args = parser.parse_args()
+# parser = argparse.ArgumentParser(description="Specify YAML configuration file path")
+# parser.add_argument("--config", type=str, default="./config.yaml", help="Path to YAML configuration file")
+# args = parser.parse_args()
 
-config_path = args.config
+# config_path = args.config
+config_path = r'./config.yaml'
 
 # Load config file
 if config_path.endswith(".yaml") or config_path.endswith(".yml"):
@@ -43,6 +44,7 @@ fpf_params = config["fpf_params"]
 max_item_num = model_params["max_item_num"]
 item_num = model_params["item_num"]
 num_neurons = model_params["num_neurons"]
+num_sensory_neurons = model_params["num_sensory_neurons"]
 dt = model_params["dt"]
 tau_max = model_params["tau_max"]
 tau_min = model_params["tau_min"]

@@ -9,6 +9,8 @@ Author: Derek Jinyu Dong
 Date: 2024-2025
 """
 
+from xml.parsers.expat import model
+
 import torch
 import torch.optim as optim
 import torch.nn.functional as F
@@ -19,7 +21,7 @@ import copy
 
 from rnn import *
 from config import *
-from utils import save_model_and_history, generate_target, generate_input
+from utils import save_model_and_history, generate_target, generate_input, load_model_and_history
 
 
 def calc_eval_error(decoded_thetas: torch.Tensor, target_thetas: torch.Tensor, 
@@ -264,9 +266,13 @@ def error_calc(model, target_train, r_stack, target_thetas, mask_coord, mask_col
     step_threshold = int((T_init + T_stimi + T_delay) / dt)
     stim_threshold = int((T_init + T_stimi)/dt)
 
-    r_delay = r_stack[stim_threshold:step_threshold, :, :]
+    step_init = int(T_init/dt)
 
+    r_delay = r_stack[stim_threshold:step_threshold, :, :]
+    r_init = r_stack[:step_init, :, :]
+    r_stim = r_stack[step_init:stim_threshold, :, :]
     r_decode = r_stack[step_threshold:, :, :]
+
     num_steps, num_trials, num_neurons = r_decode.shape
     u_hat = model.readout(r_decode.reshape(-1, num_neurons)).reshape(num_steps, num_trials, -1) # (steps, trial, max_items*2)
     
@@ -292,8 +298,15 @@ def error_calc(model, target_train, r_stack, target_thetas, mask_coord, mask_col
     activ_penalty_probe = r_decode.abs().mean()
     activ_penalty_delay = r_delay.abs().mean()
 
+    activ_pen_probe_ts = r_decode.abs().mean(dim=(1, 2))
+    activ_pen_stim_ts  = r_stim.abs().mean(dim=(1, 2))
+    activ_pen_init_ts  = r_init.abs().mean(dim=(1, 2))
+    activ_pen_delay_ts = r_delay.abs().mean(dim=(1, 2))
+
+
+
     # return mean_train_error, var_train_error, mean_eval_error, var_eval_error, activ_penalty
-    return mean_train_error, var_train_error, error_color, var_color, error_orient, var_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay
+    return mean_train_error, var_train_error, error_color, var_color, error_orient, var_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay, activ_pen_probe_ts, activ_pen_init_ts, activ_pen_stim_ts, activ_pen_delay_ts
 
 def _avg(buf):
         return sum(buf) / len(buf) if len(buf) > 0 else float('nan')
@@ -303,7 +316,7 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
     # import torch.distributed as dist
     # distributed = (world_size > 1)
     best_model = None
-    real_model = model.module if hasattr(model, 'module') else model
+    # real_model = model.module if hasattr(model, 'module') else model
 
     # Multi-stage training setup: stage switching is triggered by early stopping
     num_stages = len(multi_stage_training_noise_levels)
@@ -354,8 +367,8 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         if "training_completed" not in history:
             history["training_completed"] = False
 
-    if history["best_model_loss"] is not None and best_model is None:
-        best_model = copy.deepcopy(model)
+    # if history["best_model_loss"] is not None and best_model is None:
+    #     best_model = copy.deepcopy(model)
 
     device = model.device
     optimizer = optim.Adam(model.parameters(), lr=start_lr)
@@ -377,6 +390,12 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
     group_std_color_buffers = [[] for _ in item_num]
     group_activ_buffers = [[] for _ in item_num]
 
+    group_activ_init = []
+    group_activ_stim = []
+    group_activ_delay = []
+    group_activ_probe = []
+
+
     # Split num_trials into len(num_item) groups
     trials_per_group = num_trials // len(item_num)  # Ensure equal split
     remaining_trials = num_trials % len(item_num)  # Handle leftover trials
@@ -391,7 +410,7 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
     for iteration in range(start_iteration, num_iterations):
         noise_level = history["stage_noise_levels"][stage]
         # Set the spike noise for the current stage
-        real_model.spike_noise_factor = noise_level
+        model.spike_noise_factor = noise_level
 
         # Generate presence for each group
         input_presence = torch.zeros(num_trials, max_item_num, device=device, requires_grad=True)
@@ -408,15 +427,14 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
 
         # Update input_thetas every grad step
-        input_thetas_color  = (torch.rand(num_trials, max_item_num, device=device) * 2 * torch.pi - torch.pi).requires_grad_()  # [-π, π)
-        input_thetas_orient = (torch.rand(num_trials, max_item_num, device=device) * 2*torch.pi - torch.pi).requires_grad_()         
+        input_thetas_color  = (torch.rand(num_trials, max_item_num, device=device) * 2 * torch.pi - torch.pi) # [-π, π)
+        input_thetas_orient = (torch.rand(num_trials, max_item_num, device=device) * torch.pi - torch.pi/2)        
 
         # Generate input tensor for all trials and time steps. (num_trials, steps, 2 * max_item_num)
         u_t = generate_input(
             presence=input_presence,
             theta_colour=input_thetas_color,
             theta_orient = input_thetas_orient,
-            input_strength=input_strength,
             noise_level_color=ILC_noise,
             noise_level_orient = ILC_noise, 
             T_init=T_init,
@@ -428,8 +446,9 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
         # print(u_t[0][220, -50, :])
 
-        #mask for sine and cosine coordinates    
-        mask_coord = u_t[3]; target = u_t[1]
+        #mask for sine and cosine coordinates 
+        color_theta = u_t[0]; ori_theta = u_t[1]; p =u_t[2]; mask_over_trials_for_num_item = u_t[4]; phase_matrix = u_t[3]
+        mask_coord = u_t[-1]; target_train = u_t[5]; target_eval = u_t[-2]
         # mask for color trials
         mask_color  = (mask_coord[:, :2] == 1).any(dim=1).long()
         # maks for orient trials
@@ -437,12 +456,12 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         mask_orient = 1 - mask_color
 
 
-        r_output, _ = model(u_t[0], r0=None) # (trial, steps, neuron)
+        r_output, _ = model(color_theta, ori_theta, p, mask_over_trials_for_num_item, phase_matrix, r0=None) # (trial, steps, neuron)
         r_output_T = r_output.transpose(0, 1)  # (steps, trial, neuron)
 
 
         #     # Calculate total loss
-        mean_train_error, variance_train_error, mean_error_col, var_error_col, mean_error_orient, var_error_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay = error_calc(model, target, r_output_T, u_t[2], mask_coord, mask_color, mask_orient, train_err = True)
+        mean_train_error, variance_train_error, mean_error_col, var_error_col, mean_error_orient, var_error_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay, _, _, _, _ = error_calc(model, target_train, r_output_T, target_eval, mask_coord, mask_color, mask_orient, train_err = True)
         total_loss = lambda_err * mean_train_error + lambda_reg * activ_penalty
         
         # print(f'col:{mean_error_col}, var_col:{var_error_col}, orient:{mean_error_orient}, var_orient:{var_error_orient}')
@@ -461,14 +480,22 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         if (history["best_model_loss"] is None) or (early_stopping.best_val_loss < history["best_model_loss"]):
             history["best_model_loss"] = float(early_stopping.best_val_loss)
             history["best_model_iter"] = iteration
+            history['best_model_spike_noise_factor'] = noise_level
+            history['best_model_num_rec_neurons'] = num_neurons
+            history['sensory_neurons'] = num_sensory_neurons
             # Save a full copy of the best model in memory
             best_model = copy.deepcopy(model)
+            path_best_model = f'{model_dir}/models'
+            os.makedirs(path_best_model, exist_ok=True)
+            torch.save(best_model.state_dict(), f'{path_best_model}/model_best_sofar.pth')
 
-        if real_model.positive_input:
-            real_model.B.data = F.relu(real_model.B.data)  # Ensure B is non-negative
-        if real_model.dales_law:
-            real_model.W.data = F.relu(real_model.W.data)  # Ensure raw W is non-negative if dales law is applied.
-        
+        model.sensory_model.clamp_kappa()
+        if model.positive_input:
+            model.B.data = F.relu(model.B.data)  # Ensure B is non-negative
+        if model.dales_law:
+            model.W.data = F.relu(model.W.data)  # Ensure raw W is non-negative if dales law is applied.
+
+
 
     #     # Append errors and activations to the history buffers
         error_color_buffer.append(mean_error_col.item())
@@ -483,10 +510,10 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
         start_index = 0
         for i, count in enumerate(trial_counts):
             end_index = start_index + count
-            _, _,  gp_mean_error_col, gp_var_error_col, gp_mean_error_orient, gp_var_error_orient, gp_activ_penalty, _, _ = error_calc(model, 
-                                target[start_index:end_index], 
+            _, _,  gp_mean_error_col, gp_var_error_col, gp_mean_error_orient, gp_var_error_orient, gp_activ_penalty, _, _, gp_r_probe, gp_r_init, gp_r_stim, gp_r_delay = error_calc(model, 
+                                target_train[start_index:end_index], 
                                 r_output_T[:, start_index:end_index], 
-                                u_t[2][start_index:end_index], 
+                                target_eval[start_index:end_index], 
                                 mask_coord[start_index:end_index],
                                 mask_color[start_index:end_index], 
                                 mask_orient[start_index:end_index],
@@ -580,15 +607,26 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
 
 if __name__ == "__main__":
-    num_neurons_list = [128, 256, 512]
+    num_neurons_list = [512]
+    num_sensory_neurons_list = [80, 100]
     proj_dir = r"C:\Users\65826\Desktop\VWM_RNN_results"
-    for num_neurons in num_neurons_list:
-        print(f'Training model with {num_neurons} neurons')
-        model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}')
-        os.makedirs(model_dir, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = RNNMemoryModel(max_item_num, num_neurons, dt, tau_min, tau_max, spike_noise_type,
-                            final_spike_noise_factor, saturation_firing_rate, device, positive_input, dales_law)
-        model = model.to(device)
-        history = train(model=model, model_dir=model_dir)
+    for num_neurons in num_neurons_list:
+        for num_sensory_neurons in num_sensory_neurons_list:
+            print(f'Training model with {num_neurons} neurons')
+            model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}_{num_sensory_neurons}_sens_neurons')
+            model = RNNMemoryModel(max_item_num, num_neurons, num_sensory_neurons, input_strength, 
+                                    dt, tau_min, tau_max, spike_noise_type,
+                                    final_spike_noise_factor, saturation_firing_rate, device, 
+                                    positive_input, dales_law)
+            
+            if os.path.isdir(model_dir) and os.path.isfile(os.path.join(model_dir, 'training_history.yaml')):
+                model, history = load_model_and_history(model, model_dir, device = device)
+
+            else:
+                os.makedirs(model_dir, exist_ok=True)
+                history = None
+          
+            model = model.to(device)
+            history = train(model=model, model_dir=model_dir, history = history)
