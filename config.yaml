@@ -1,6 +1,7 @@
 model_params:
   max_item_num: 6
   item_num: [1, 2, 3, 4, 5, 6]
+  trial_ratios: [0.05, 0.09, 0.1, 0.13, 0.3, 0.33]
   num_neurons: 512
   num_sensory_neurons: 40
   dt: 10
@@ -27,7 +28,7 @@ training_params:
   eta: 0.0001
   lambda_reg: 0.00001
   lambda_err: 1.0
-  num_trials: 2400
+  num_trials: 600
   logging_period: 10
   early_stop_patience: 120
   adaptive_lr_patience: 100

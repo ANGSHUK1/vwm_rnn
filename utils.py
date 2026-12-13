@@ -95,7 +95,7 @@ def generate_input(presence, theta_colour, theta_orient,
         cue_type = torch.randint(0, 2, (num_trials,), device=device)            # (N,)
 
     col = wrap(theta_colour + noise_level_color * torch.randn_like(theta_colour), 2 * torch.pi)
-    ori = wrap(theta_orient + noise_level_orient * torch.randn_like(theta_orient), torch.pi)
+    ori = wrap(theta_orient + noise_level_orient * torch.randn_like(theta_orient), 2 * torch.pi)
 
     theta = col[:, None, :].repeat(1, steps, 1)      
     Phi = ori[:, None, :].repeat(1, steps, 1)
@@ -107,8 +107,8 @@ def generate_input(presence, theta_colour, theta_orient,
     #keeps track of which probe id (item num) per time 
     mask = presence[:, None, :].repeat(1, steps, 1)
 
-    theta[:, init] = wrap(torch.rand(num_trials, n_init, max_item_num, device=device) * 2 * torch.pi, 2 * torch.pi)
-    Phi[:, init] = wrap(torch.rand(num_trials, n_init, max_item_num, device=device) * torch.pi, torch.pi)
+    theta[:, init] = wrap(torch.zeros(num_trials, n_init, max_item_num, device=device) * 2 * torch.pi, 2 * torch.pi)
+    Phi[:, init] = wrap(torch.zeros(num_trials, n_init, max_item_num, device=device) * 2*torch.pi, 2*torch.pi)
 
     p[:, stim] = 1.0
 
@@ -120,13 +120,17 @@ def generate_input(presence, theta_colour, theta_orient,
 
     th_c = theta_colour[ar, probe_idx]
     th_o = theta_orient[ar, probe_idx]
-    target_model = torch.stack([th_c.cos(), th_c.sin(), (2*th_o).cos(), (2*th_o).sin()], dim=-1)   # (N, 4)
-    target_thetas = torch.where(cue_type == 0, 2*th_o, th_c)                                 # (N,)
+    
+    phi_vec_for_model   = torch.stack([th_o.cos(),   th_o.sin()],   dim=-1)  # (3, 2)
+    theta_vec_for_model = torch.stack([th_c.cos(), th_c.sin()], dim=-1)  # (3, 2)
 
-    report_ori = (cue_type == 0).float()[:, None]                 
-    report_mask = torch.cat([(1 - report_ori).expand(-1, 2), report_ori.expand(-1, 2)], dim=-1)
+    target_model = torch.where((cue_type == 0).unsqueeze(-1), phi_vec_for_model, theta_vec_for_model)
+    target_thetas = torch.where(cue_type == 0, th_o, th_c)                                 # (N,)
 
-    return theta, Phi, p, phase_matrix, mask, target_model, target_thetas, report_mask
+    # report_ori = (cue_type == 0).float()[:, None]                 
+    # report_mask = torch.cat([(1 - report_ori).expand(-1, 2), report_ori.expand(-1, 2)], dim=-1)
+
+    return theta, Phi, p, phase_matrix, mask, target_model, target_thetas, cue_type
 
 def plot_results(decoded_orientations_dict):
     """Plot decoded orientations over time with target references."""

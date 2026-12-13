@@ -193,8 +193,7 @@ def _train_error_rad(u_hat: torch.Tensor, u_0: torch.Tensor,
     return error_per_trial.mean(), error_per_trial.var()
 
 
-def _train_error_norml2(u_hat: torch.Tensor, u_0: torch.Tensor,
-                        mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _train_error_norml2(u_hat: torch.Tensor, u_0: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Calculate normalized L2 training error.
 
@@ -213,24 +212,22 @@ def _train_error_norml2(u_hat: torch.Tensor, u_0: torch.Tensor,
     Returns:
         tuple: (mean_error, variance_error) - scalar training error statistics
     """
-    steps, trials, _ = u_hat.shape
+    # steps, trials, _ = u_hat.shape
 
-    # Split into features: [..., features, (cos, sin)]
-    u_hat_reshaped = u_hat.reshape(steps, trials, 2, 2)  # [steps, trials, 2, 2]
-    u_0_reshaped = u_0.reshape(trials, 2, 2)              # [trials, 2, 2]
-    mask_reshaped = mask.reshape(trials, 2, 2)            # [trials, 2, 2]
+    # # # Split into features: [..., features, (cos, sin)]
+    # # u_hat_reshaped = u_hat.reshape(steps, trials, -1)  # [steps, trials, 2, 2]
+    # # u_0_reshaped = u_0.reshape(trials, -1)              # [trials, 2, 2]
 
-    # Normalize each feature's (cos, sin) to unit length (per time step)
-    u_hat_norm = F.normalize(u_hat_reshaped, dim=-1)      # [steps, trials, 2, 2]
-    u_0_norm = F.normalize(u_0_reshaped, dim=-1)          # [trials, 2, 2]
+    u_hat_norm = F.normalize(u_hat, dim=-1)     
+    # u_0_norm = F.normalize(u_0, dim=-1)         
 
-    # Average normalized predictions over time steps
-    u_hat_norm_mean = u_hat_norm.mean(dim=0)              # [trials, 2, 2]
+    u_hat_norm_mean = u_hat_norm.mean(dim=0)          
 
     # Masked L2 error per trial (only the reported feature contributes)
-    error_per_trial = torch.sqrt(
-        (((u_0_norm - u_hat_norm_mean) ** 2) * mask_reshaped).sum(dim=(-2, -1))
-    )                                                      # [trials]
+    # error_per_trial = torch.sqrt(
+    #     (((u_0 - u_hat_norm_mean) ** 2)).sum(dim=(-2, -1))
+    # ) 
+    error_per_trial = torch.linalg.norm(u_0 - u_hat_norm_mean, dim=-1)                                                     # [trials]
 
     return error_per_trial.mean(), error_per_trial.var()
 
@@ -285,12 +282,12 @@ def error_calc(model, target_train, r_stack, target_thetas, mask_coord, mask_col
                 f"Unknown error_def '{error_def}'. "
                 f"Valid options: {list(_ERROR_FN.keys())}"
             )
-        mean_train_error, var_train_error = calc_train_error(u_hat, target_train, mask_coord)
+        mean_train_error, var_train_error = calc_train_error(u_hat, target_train)
     else:
         mean_train_error, var_train_error = torch.nan, torch.nan
 
     # Calculate evaluation error (angular)
-    decoded_thetas = model.decode(u_hat.mean(dim = 0), mask_coord) # -> (trial, max_items)
+    decoded_thetas = model.decode(u_hat.mean(dim = 0)) # -> (trial, max_items)
     error_color, var_color, error_orient, var_orient = calc_eval_error(decoded_thetas, target_thetas, mask_color, mask_orient)
 
     # Calculate activation penalty (using all time steps)
@@ -397,10 +394,12 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
 
     # Split num_trials into len(num_item) groups
-    trials_per_group = num_trials // len(item_num)  # Ensure equal split
-    remaining_trials = num_trials % len(item_num)  # Handle leftover trials
+    trial_counts = [int(num_trials * tr_ratio) for tr_ratio in trial_ratios]
+
+    # trials_per_group = num_trials // len(item_num)  # Ensure equal split
+    # remaining_trials = num_trials % len(item_num)  # Handle leftover trials
     # Adjust trials count for each group (distribute leftovers)
-    trial_counts = [trials_per_group + (1 if i < remaining_trials else 0) for i in range(len(item_num))]
+    # trial_counts = [trials_per_group + (1 if i < remaining_trials else 0) for i in range(len(item_num))]
 
     # Only display progress bar in the main process (rank 0).
     pbar = tqdm(total=num_iterations, initial=start_iteration, desc="Training:", unit="iter", smoothing=0.0, dynamic_ncols=True) if rank == 0 else None 
@@ -448,20 +447,17 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
         #mask for sine and cosine coordinates 
         color_theta = u_t[0]; ori_theta = u_t[1]; p =u_t[2]; mask_over_trials_for_num_item = u_t[4]; phase_matrix = u_t[3]
-        mask_coord = u_t[-1]; target_train = u_t[5]; target_eval = u_t[-2]
+        cue_type = u_t[-1]; target_train = u_t[5]; target_eval = u_t[-2]
         # mask for color trials
-        mask_color  = (mask_coord[:, :2] == 1).any(dim=1).long()
-        # maks for orient trials
-
-        mask_orient = 1 - mask_color
-
+        mask_color  = cue_type
+        mask_orient = ~mask_color 
 
         r_output, _ = model(color_theta, ori_theta, p, mask_over_trials_for_num_item, phase_matrix, r0=None) # (trial, steps, neuron)
         r_output_T = r_output.transpose(0, 1)  # (steps, trial, neuron)
 
 
         #     # Calculate total loss
-        mean_train_error, variance_train_error, mean_error_col, var_error_col, mean_error_orient, var_error_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay, _, _, _, _ = error_calc(model, target_train, r_output_T, target_eval, mask_coord, mask_color, mask_orient, train_err = True)
+        mean_train_error, variance_train_error, mean_error_col, var_error_col, mean_error_orient, var_error_orient, activ_penalty, activ_penalty_probe, activ_penalty_delay, _, _, _, _ = error_calc(model, target_train, r_output_T, target_eval, None , mask_color, mask_orient, train_err = True)
         total_loss = lambda_err * mean_train_error + lambda_reg * activ_penalty
         
         # print(f'col:{mean_error_col}, var_col:{var_error_col}, orient:{mean_error_orient}, var_orient:{var_error_orient}')
@@ -514,7 +510,7 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
                                 target_train[start_index:end_index], 
                                 r_output_T[:, start_index:end_index], 
                                 target_eval[start_index:end_index], 
-                                mask_coord[start_index:end_index],
+                                None, 
                                 mask_color[start_index:end_index], 
                                 mask_orient[start_index:end_index],
                                 train_err=False)
@@ -607,15 +603,15 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
 
 if __name__ == "__main__":
-    num_neurons_list = [512]
-    num_sensory_neurons_list = [80, 100]
+    num_neurons_list = [256]
+    num_sensory_neurons_list = [5, 10]
     proj_dir = r"C:\Users\65826\Desktop\VWM_RNN_results"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     for num_neurons in num_neurons_list:
         for num_sensory_neurons in num_sensory_neurons_list:
             print(f'Training model with {num_neurons} neurons')
-            model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}_{num_sensory_neurons}_sens_neurons')
+            model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}_{num_sensory_neurons}_sens_neurons_test')
             model = RNNMemoryModel(max_item_num, num_neurons, num_sensory_neurons, input_strength, 
                                     dt, tau_min, tau_max, spike_noise_type,
                                     final_spike_noise_factor, saturation_firing_rate, device, 

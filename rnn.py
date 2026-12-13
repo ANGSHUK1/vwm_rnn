@@ -13,6 +13,7 @@ Date: 2024-2025
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributions import Uniform
 import math
 from typing import Optional, Tuple, Union
 
@@ -26,15 +27,19 @@ class VonMisesPopulation(nn.Module):
     mask  : (B, N) bool, True = item present
     returns (B, M)
     """
-    def __init__(self, M , input_strength, kappa1_init = 1.0, kappa2_init= 1.0, kappa_min=1e-3, device = 'cpu'):
+    def __init__(self, M , input_strength, kappa1_init = 3.0, kappa2_init= 2.0, kappa_min=1e-3, device = 'cpu'):
         super().__init__()
         
-        self.register_buffer("phi", torch.arange(M) / M * 2 * torch.pi - torch.pi)   # colour pref, [-pi, pi)
-        self.register_buffer("psi", (torch.arange(M) / M)[torch.randperm(M)] * torch.pi - torch.pi / 2)   # orientation pref, [-pi/2, pi/2)
-        self.k1 = nn.Parameter(torch.full((M,), float(kappa1_init)))
-        self.k2 = nn.Parameter(torch.full((M,), float(kappa2_init)))
+        theta = torch.arange(M) / M * 2 * torch.pi - torch.pi   
+        phi = torch.arange(M) / M * 2 * torch.pi - torch.pi  
+
+        conjunctive_units = torch.cartesian_prod(theta, phi)  
+
+        self.register_buffer("phi", conjunctive_units[:, 0])   
+        self.register_buffer("psi", conjunctive_units[:, 1])   
+        self.register_buffer("k1", Uniform(kappa1_init-1, kappa1_init).sample((M**2,)))
+        self.register_buffer("k2", Uniform(kappa2_init-1, kappa2_init).sample((M**2,)))
         self.input_strength = input_strength
-        # input scale per neuron
         
         self.kappa_min = kappa_min 
 
@@ -48,11 +53,9 @@ class VonMisesPopulation(nn.Module):
         g1 = p[:, 0:1] * self.k1                                                    # (B, M)
         g2 = p[:, 1:2] * self.k2  
 
-        Phi2, psi2 = 2 * Phi, 2 * self.psi
-
-        X = torch.stack([theta.cos(), theta.sin(), Phi2.cos(), Phi2.sin()], -1)    # (B, N, 4)
+        X = torch.stack([theta.cos(), theta.sin(), Phi.cos(), Phi.sin()], -1)    # (B, N, 4)
         W = torch.stack([g1 * self.phi.cos(), g1 * self.phi.sin(),
-                         g2 * psi2.cos(),     g2 * psi2.sin()], -1)                # (B, M, 4)
+                         g2 * self.psi.cos(),     g2 * self.psi.sin()], -1)                # (B, M, 4)
         L = X @ W.transpose(-1, -2) - (g1 + g2)[:, None, :] 
         
         s = L.exp()                                                                 # (B, N, M)
@@ -181,13 +184,13 @@ class RNNMemoryModel(nn.Module):
 
             
         if self.positive_input:
-            std = 1.25331413 / num_sensory_neurons
-            self.B = nn.Parameter(torch.randn(num_neurons, num_sensory_neurons, device=device).abs() * std)
+            std = 1.25331413 / num_sensory_neurons**2
+            self.B = nn.Parameter(torch.randn(num_neurons, num_sensory_neurons**2, device=device).abs() * std)
 
 
         # Initialize readout weight matrix F
         # Maps from neural activities to decoded orientations
-        output_dim = 4  # cos, sin for each decoded item
+        output_dim = 2  # cos, sin for each decoded item
         std = (2 / (num_neurons + output_dim))**0.5
         self.F = nn.Parameter(
             torch.randn(output_dim, num_neurons, device=device) * std
@@ -373,14 +376,8 @@ class RNNMemoryModel(nn.Module):
         return (self.F @ self.observed_r(r).T).T
     
     @torch.jit.export
-    def decode(self, u_hat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        trials = u_hat.shape[0]
-        u = u_hat.reshape(trials, 2, 2)                                # [trials, channel, (cos, sin)]
+    def decode(self, u_hat: torch.Tensor) -> torch.Tensor:
 
-        # Raw angles for both channels
-        angles = torch.atan2(u[..., 1], u[..., 0])                     # [trials, 2], in (-pi, pi]
-        # Pick the reported channel per trial
-        feat_mask = mask.reshape(trials, 2, 2)[..., 0]                 # [trials, 2], one-hot
-        decoded_thetas = (angles * feat_mask).sum(dim=1)               # [trials]
-
+        decoded_thetas = torch.atan2(u_hat[:, 1], u_hat[:, 0])   
+                          # [trials, 2], in (-pi, pi]
         return decoded_thetas

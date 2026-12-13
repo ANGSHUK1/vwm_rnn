@@ -43,6 +43,7 @@ fpf_params = config["fpf_params"]
 # Model parameters
 max_item_num = model_params["max_item_num"]
 item_num = model_params["item_num"]
+trial_ratios = model_params['trial_ratios']  # Default to uniform distribution if not specified
 num_neurons = model_params["num_neurons"]
 num_sensory_neurons = model_params["num_sensory_neurons"]
 dt = model_params["dt"]
