@@ -58,12 +58,12 @@ class VonMisesPopulation(nn.Module):
                          g2 * self.psi.cos(),     g2 * self.psi.sin()], -1)                # (B, M, 4)
         L = X @ W.transpose(-1, -2) - (g1 + g2)[:, None, :] 
         
-        s = L.exp()                                                                 # (B, N, M)
+        s = L.exp()   
         if mask is not None:
-            s = s * mask[..., None]                                                 # absent items → 0
+            s = s * mask[..., None]  
         
-        s = s.sum(dim=-2)                                                           # (B, M)
-
+        # print('this is s after masking: ', s)                                               # absent items → 0
+        s = s.sum(dim=-2)         
         norm = torch.special.i0e(g1) * torch.special.i0e(g2)                        # (B, M)
         return self.input_strength * s / norm                   # (B, M)
   
@@ -105,7 +105,7 @@ class RNNMemoryModel(nn.Module):
                  tau_min: float = 50, tau_max: float = 50, 
                  spike_noise_type: str = "gamma", spike_noise_factor: float = 0.0, 
                  saturation_firing_rate: float = 60.0, device: str = 'cpu', 
-                 positive_input: bool = True, dales_law: bool = True):
+                 positive_input: bool = True, dales_law: bool = True, kappa_1_init: int = 1, kappa_2_init:int = 1):
     
         super(RNNMemoryModel, self).__init__()
         # Initialize core parameters
@@ -120,7 +120,8 @@ class RNNMemoryModel(nn.Module):
         self.positive_input = positive_input
         self.saturation_firing_rate = saturation_firing_rate
         self.dales_law = dales_law
-        self.sensory_model = VonMisesPopulation(M = num_sensory_neurons, input_strength = input_strength, device=device)
+        self.sensory_model = VonMisesPopulation(M = num_sensory_neurons, input_strength = input_strength, 
+                                                kappa1_init= kappa_1_init, kappa2_init= kappa_2_init, device=device)
  
 
         # Select noise function based on type

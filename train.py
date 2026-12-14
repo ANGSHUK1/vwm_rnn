@@ -42,7 +42,7 @@ def calc_eval_error(decoded_thetas: torch.Tensor, target_thetas: torch.Tensor,
             - variance_angular_error (torch.Tensor): Scalar variance of angular errors
     """
     # Compute angular difference with proper wraparound handling
-    angular_diff = (target_thetas - decoded_thetas + torch.pi) % (2 * torch.pi) - torch.pi
+    angular_diff = ((target_thetas - decoded_thetas) + torch.pi) % (2 * torch.pi) - torch.pi
 
     err = angular_diff.abs()                        # (trials,), already per trial
 
@@ -427,7 +427,7 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
         # Update input_thetas every grad step
         input_thetas_color  = (torch.rand(num_trials, max_item_num, device=device) * 2 * torch.pi - torch.pi) # [-π, π)
-        input_thetas_orient = (torch.rand(num_trials, max_item_num, device=device) * torch.pi - torch.pi/2)        
+        input_thetas_orient = (torch.rand(num_trials, max_item_num, device=device) * 2*torch.pi - torch.pi)        
 
         # Generate input tensor for all trials and time steps. (num_trials, steps, 2 * max_item_num)
         u_t = generate_input(
@@ -603,26 +603,30 @@ def train(model, model_dir, history=None, rank=0, world_size=1):
 
 
 if __name__ == "__main__":
-    num_neurons_list = [256]
-    num_sensory_neurons_list = [5, 10]
+    num_neurons_list = [512]
+    num_sensory_neurons_list = [12]
+    kappa_list = [[5, 6, 7],  [7, 8, 9]]
+    kappa_comb = [(a,b) for a in kappa_list[0] for b in kappa_list[1]]
+
     proj_dir = r"C:\Users\65826\Desktop\VWM_RNN_results"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     for num_neurons in num_neurons_list:
         for num_sensory_neurons in num_sensory_neurons_list:
-            print(f'Training model with {num_neurons} neurons')
-            model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}_{num_sensory_neurons}_sens_neurons_test')
-            model = RNNMemoryModel(max_item_num, num_neurons, num_sensory_neurons, input_strength, 
-                                    dt, tau_min, tau_max, spike_noise_type,
-                                    final_spike_noise_factor, saturation_firing_rate, device, 
-                                    positive_input, dales_law)
-            
-            if os.path.isdir(model_dir) and os.path.isfile(os.path.join(model_dir, 'training_history.yaml')):
-                model, history = load_model_and_history(model, model_dir, device = device)
+            for k1, k2 in kappa_comb:
+                print(f'Training model with {num_neurons} neurons, num_sensory_neurons: {num_sensory_neurons}, k1: {k1} and k2: {k2}')
+                model_dir = os.path.join(proj_dir, f'{max_item_num}_items', f'{num_neurons}_{num_sensory_neurons}_sens_neurons_squared_kappa_col_{k1}_kappa_ori_{k2}')
+                model = RNNMemoryModel(max_item_num, num_neurons, num_sensory_neurons, input_strength, 
+                                        dt, tau_min, tau_max, spike_noise_type,
+                                        final_spike_noise_factor, saturation_firing_rate, device, 
+                                        positive_input, dales_law, kappa_1_init=k1, kappa_2_init=k2)
+                
+                if os.path.isdir(model_dir) and os.path.isfile(os.path.join(model_dir, 'training_history.yaml')):
+                    model, history = load_model_and_history(model, model_dir, device = device)
 
-            else:
-                os.makedirs(model_dir, exist_ok=True)
-                history = None
-          
-            model = model.to(device)
-            history = train(model=model, model_dir=model_dir, history = history)
+                else:
+                    os.makedirs(model_dir, exist_ok=True)
+                    history = None
+            
+                model = model.to(device)
+                history = train(model=model, model_dir=model_dir, history = history)
